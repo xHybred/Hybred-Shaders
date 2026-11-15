@@ -61,13 +61,13 @@
 
 uniform float SMAAEdgeThreshold <
     ui_type = "slider";
-    ui_min = 0.001;
-    ui_max = 1.0;
-    ui_step = 0.001;
+    ui_min = 0.05;
+    ui_max = 0.09;
+    ui_step = 0.005;
     ui_label = "Edge Threshold";
     ui_tooltip = "Color difference required to mark a pixel as an edge.";
     ui_category = "SMAA-ACE";
-> = 0.100;
+> = 0.07;
 
 uniform int SMAAMaxSearchSteps <
     ui_type = "slider";
