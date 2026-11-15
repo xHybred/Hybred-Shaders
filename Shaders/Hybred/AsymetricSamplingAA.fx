@@ -1,13 +1,11 @@
 //+++++++++++++++++++++++++++++++++++++++++++++++++++++
-// Asymetric Sampling Anti-Aliasing v1.0 by Hybred
+// Asymetric Sampling Anti-Aliasing v1.5 by Hybred
 // Off-center sampling meant to exploit persistence of vision to reduce aliasing
 // This is more effective the higher your FPS is. 120fps+ recommended
 // GitHub: https://github.com/xHybred/Hybred-Shaders/tree/main/Shaders
 //+++++++++++++++++++++++++++++++++++++++++++++++++++++
 
 #include "ReShade.fxh"
-
-#define PHI (1.6180339887498)
 
 uniform uint frame_count < source = "framecount"; >;
 
@@ -23,7 +21,7 @@ uniform float JitterAmount < \
     ui_max = 1.0; \
     ui_step = 0.05; \
     ui_type = "slider"; \
-    ui_tooltip = "How much the noise moves, which is what causes the AA effect"; \
+    ui_tooltip = "Maximum jitter radius in pixels. 0.5 samples the full pixel, 0.25 covers 25% of its area. Values above 0.5 add noise"; \
 > = 0.45;
 
 uniform float BlurAmount < \
@@ -32,7 +30,7 @@ uniform float BlurAmount < \
     ui_max = 1.0; \
     ui_step = 0.05; \
     ui_type = "slider"; \
-    ui_tooltip = "How much blurring occurs on whatever is considered an edge"; \
+    ui_tooltip = "Blur radius applied after jittering. 0 uses the jittered sample directly"; \
 > = 0.40;
 
 uniform float EdgeThreshold < \
@@ -41,7 +39,7 @@ uniform float EdgeThreshold < \
     ui_max = 0.5; \
     ui_step = 0.005; \
     ui_type = "slider"; \
-    ui_tooltip = "Strength of edge detection in bright spots, higher values reduces what the AA is applied to"; \
+    ui_tooltip = "Base edge detection threshold. Higher values leave more of the image alone"; \
 > = 0.25;
 
 uniform float ContrastPredicationRange < \
@@ -50,12 +48,22 @@ uniform float ContrastPredicationRange < \
     ui_max = 1.0; \
     ui_step = 0.05; \
     ui_type = "slider"; \
-    ui_tooltip = 
-        "Strength of edge detection in dark spots, higher values reduces what the AA is applied to"; \
+    ui_tooltip = "How much the threshold drops in dark areas. Higher values catch more dark edges"; \
 > = 0.8;
 
-uniform bool EdgeDebug <
-    ui_type = "radio";
+uniform bool DetectColorEdges < \
+    ui_label = "Detect Color-Only Edges"; \
+    ui_tooltip = "Also treat large color changes with little brightness change as edges"; \
+> = true;
+
+uniform bool LowFramerateMode < \
+    ui_label = "Low Frame Rate Mode"; \
+    ui_tooltip = "Average four jittered samples per edge pixel. Reduces noise at low frame rates, costs about four times as much"; \
+> = false;
+
+uniform bool EdgeDebug < \
+    ui_label = "Show Edge Mask"; \
+    ui_tooltip = "Show detected edges as white"; \
 > = false;
 
 //+++++++++++++++++++++++++++++++++++++++++++++++++++++
@@ -64,24 +72,38 @@ uniform bool EdgeDebug <
 
 #define BUFFER_INFO float2(BUFFER_RCP_WIDTH, BUFFER_RCP_HEIGHT)
 #define LUMA_WEIGHTS float3(2.0, 6.0, 1.0)
+#define LUMA_NORM_WEIGHTS (LUMA_WEIGHTS / 9.0)
+#define R2_SEQUENCE float2(0.754877666, 0.569840291)
+
+// 8-bit gamma-encoded backbuffers need matching sRGB read and write views.
+// Without the write view the shader outputs linear values and edges turn black.
+#if (BUFFER_COLOR_SPACE == 1) && (BUFFER_COLOR_BIT_DEPTH <= 8)
+#define ASAA_SRGB 1
+#else
+#define ASAA_SRGB 0
+#endif
 
 texture2D ColorTex : COLOR;
-sampler2D sColorTex { Texture = ColorTex; };
-
-sampler linearBuffer
+sampler2D sColorTex
 {
-	Texture = ReShade::BackBufferTex;
+	Texture = ColorTex;
 	AddressU = Clamp; AddressV = Clamp;
 	MipFilter = Point; MinFilter = Linear; MagFilter = Linear;
-	SRGBTexture = true;
+	SRGBTexture = ASAA_SRGB;
 };
 
+// Backbuffer has no mips. LOD 0 also keeps derivative use out of the discard path.
+float3 SampleColor(float2 uv)
+{
+	return tex2Dlod(sColorTex, float4(uv, 0.0, 0.0)).rgb;
+}
 
-// https://www.shadertoy.com/view/ltB3zD
-float GetGoldNoise(float2 vpos, float seed){
-    float n = frac(tan(distance(vpos * PHI, vpos) * seed) * vpos.x);
-    n = isnan(n) ? 0.0 : n;
-    return n;
+// Sin-free hash; stable at large coordinates and no short repeating cycle.
+float2 Hash22(float2 p)
+{
+	float3 p3 = frac(float3(p, 0.0) * float3(0.1031, 0.1030, 0.0973));
+	p3 += dot(p3, p3.yzx + 33.33);
+	return frac((p3.xx + p3.yz) * p3.zy);
 }
 
 void EdgeDetectionVS(
@@ -93,56 +115,136 @@ void EdgeDetectionVS(
 {
 	PostProcessVS(id, position, texcoord);
 	offset[0] = mad(BUFFER_INFO.xyxy, float4(-1.0, 0.0, 0.0, -1.0), texcoord.xyxy);
-    offset[1] = mad(BUFFER_INFO.xyxy, float4( 1.0, 0.0, 0.0,  1.0), texcoord.xyxy);
+	offset[1] = mad(BUFFER_INFO.xyxy, float4( 1.0, 0.0, 0.0,  1.0), texcoord.xyxy);
+}
+
+float Luma(float3 c)
+{
+	return saturate(dot(c, LUMA_NORM_WEIGHTS));
+}
+
+float EdgeDelta(float3 a, float3 b)
+{
+	float3 d = abs(a - b);
+	float result = dot(d, LUMA_WEIGHTS);
+	if (DetectColorEdges)
+	{
+		// Catch isoluminant edges the luma test misses.
+		result = max(result, max(d.r, max(d.g, d.b)) * 3.0);
+	}
+	return result;
+}
+
+float3 BlurEdge(float2 sampleUV, float2 normalDir, float2 tangentDir)
+{
+	float3 center = SampleColor(sampleUV);
+	float3 acrossA = SampleColor(sampleUV + normalDir);
+	float3 acrossB = SampleColor(sampleUV - normalDir);
+	float3 alongA = SampleColor(sampleUV + tangentDir);
+	float3 alongB = SampleColor(sampleUV - tangentDir);
+	return 0.40 * center
+		+ 0.20 * (acrossA + acrossB)
+		+ 0.10 * (alongA + alongB);
+}
+
+float3 BlurAt(float2 sampleUV, float2 normalDir, float2 tangentDir)
+{
+	float3 result;
+	// All five taps would land on the same texel at zero radius.
+	if (BlurAmount <= 0.0)
+		result = SampleColor(sampleUV);
+	else
+		result = BlurEdge(sampleUV, normalDir, tangentDir);
+	return result;
 }
 
 void PS_Main(in VSOUT i, out float3 o : SV_Target0, in float4 offset[2] : TEXCOORD1)
 {
-    float3 curr = tex2D(linearBuffer, i.uv).rgb;
-    float3 left = tex2D(linearBuffer, offset[0].xy).rgb;
-    float3 top = tex2D(linearBuffer, offset[0].zw).rgb;
-    float3 right = tex2D(linearBuffer, offset[1].xy).rgb;
-    float3 bottom = tex2D(linearBuffer, offset[1].zw).rgb;
+	float3 curr = SampleColor(i.uv);
+	o = curr;
 
-    float ld = dot(abs(curr - left), LUMA_WEIGHTS);
-    float td = dot(abs(curr - top), LUMA_WEIGHTS);
-    float rd = dot(abs(curr - right), LUMA_WEIGHTS);
-    float bd = dot(abs(curr - bottom), LUMA_WEIGHTS);
+	float3 left = SampleColor(offset[0].xy);
+	float3 top = SampleColor(offset[0].zw);
+	float3 right = SampleColor(offset[1].xy);
+	float3 bottom = SampleColor(offset[1].zw);
 
-    float maxDelta = max(max(ld,td), max(rd, bd));
+	float currLuma = Luma(curr);
+	float leftLuma = Luma(left);
+	float topLuma = Luma(top);
+	float rightLuma = Luma(right);
+	float bottomLuma = Luma(bottom);
 
-    float currLuma = dot(curr, LUMA_WEIGHTS);
+	float brightT = max(EdgeThreshold, 1e-5);
+	float darkT = max(EdgeThreshold * (1.0 - ContrastPredicationRange), 1e-5);
+	float thresholdRange = brightT - darkT;
 
-    float scaling = 1.0 - currLuma;
+	// Dark side sets the threshold so both sides of a boundary trigger.
+	float ld = EdgeDelta(curr, left) / (darkT + thresholdRange * min(currLuma, leftLuma));
+	float td = EdgeDelta(curr, top) / (darkT + thresholdRange * min(currLuma, topLuma));
+	float rd = EdgeDelta(curr, right) / (darkT + thresholdRange * min(currLuma, rightLuma));
+	float bd = EdgeDelta(curr, bottom) / (darkT + thresholdRange * min(currLuma, bottomLuma));
 
-    float threshold = mad(scaling, -(ContrastPredicationRange * EdgeThreshold), EdgeThreshold);
+	float edgeStrength = max(max(ld, td), max(rd, bd));
 
-    float edge = step(threshold, maxDelta);
+	// Soft cut at the threshold.
+	float edge = smoothstep(0.75, 1.0, edgeStrength);
 
-    if(edge < 1.0) {
-        if(EdgeDebug) {
-            o = float3(0.0,0.0,0.0);
-            return;
-        }
-        discard;
-    } else if(EdgeDebug) {
-        o = float3(1.0,1.0,1.0);
-        return;
-    }
+	if (EdgeDebug)
+	{
+		o = float3(edge, edge, edge);
+		return;
+	}
 
-    float noise = GetGoldNoise(i.vpos.xy, frame_count % 16 + 1);
-    i.uv += (noise * 2.0 - 1.0) * BUFFER_PIXEL_SIZE * JitterAmount;
+	if (edge <= 0.0)
+		discard;
 
-    float blur = BlurAmount;
-    float2 blurDir = float2(blur, 0.0) * BUFFER_PIXEL_SIZE;
-    float3 blurredSample = 0.25 * (
-        tex2D(sColorTex, i.uv - blurDir.xy).rgb +
-        tex2D(sColorTex, i.uv + blurDir.xy).rgb +
-        tex2D(sColorTex, i.uv - blurDir.yx).rgb +
-        tex2D(sColorTex, i.uv + blurDir.yx).rgb
-    );
+	if (BlurAmount <= 0.0 && JitterAmount <= 0.0)
+	{
+		o = curr;
+		return;
+	}
 
-    o = blurredSample;
+	// Follow the gradient. Tangent taps average along the edge, not across it.
+	float2 normalDir = 0.0;
+	float2 tangentDir = 0.0;
+	if (BlurAmount > 0.0)
+	{
+		float2 gradient = float2(rightLuma - leftLuma, bottomLuma - topLuma);
+		float len2 = dot(gradient, gradient);
+		float2 dir = gradient * rsqrt(max(len2, 1e-10));
+		// Horizontal fallback when luma is flat (color-only edges).
+		dir += float2(1.0, 0.0) * step(len2, 1e-10);
+		normalDir = dir * (BUFFER_PIXEL_SIZE * BlurAmount);
+		tangentDir = float2(-normalDir.y, normalDir.x);
+	}
+
+	// R2 sequence with a per-pixel phase; less shimmer than white noise.
+	float2 phase = Hash22(i.vpos.xy);
+	float2 frameOffset = (float)frame_count * R2_SEQUENCE;
+	float2 jitterRadius = BUFFER_PIXEL_SIZE * JitterAmount * 2.0;
+
+	float3 blurred;
+	if (LowFramerateMode)
+	{
+		blurred = 0.0;
+		float2 sampleBase = phase + frameOffset * 4.0;
+		[unroll]
+		for (int s = 0; s < 4; s++)
+		{
+			float2 noise = frac(sampleBase + R2_SEQUENCE * (float)s);
+			float2 sampleUV = i.uv + (noise - 0.5) * jitterRadius;
+			blurred += BlurAt(sampleUV, normalDir, tangentDir);
+		}
+		blurred *= 0.25;
+	}
+	else
+	{
+		float2 noise = frac(phase + frameOffset);
+		float2 sampleUV = i.uv + (noise - 0.5) * jitterRadius;
+		blurred = BlurAt(sampleUV, normalDir, tangentDir);
+	}
+
+	o = lerp(curr, blurred, edge);
 }
 
 //+++++++++++++++++++++++++++++++++++++++++++++++++++++
@@ -151,5 +253,10 @@ void PS_Main(in VSOUT i, out float3 o : SV_Target0, in float4 offset[2] : TEXCOO
 
 technique ASAA
 {
-    pass { VertexShader = EdgeDetectionVS; PixelShader = PS_Main; }
+	pass
+	{
+		VertexShader = EdgeDetectionVS;
+		PixelShader = PS_Main;
+		SRGBWriteEnable = ASAA_SRGB;
+	}
 }
